@@ -10,7 +10,14 @@ const scrypt = promisify(crypto.scrypt) as (pw: string, salt: Buffer, len: numbe
 export const SESSION_COOKIE = 'sa_session';
 const SESSION_DAYS = 14;
 
-export type Role = 'admin' | 'viewer';
+/**
+ * super_admin: everything an admin can do, plus custom names / photos (aliases), sees real names as tooltips,
+ *              and manages other super admins. admin: all content and admin tools, but only ever sees aliases.
+ * viewer: read-only, limited to the communities / Slack accounts granted.
+ */
+export type Role = 'super_admin' | 'admin' | 'viewer';
+export const ROLES = ['super_admin', 'admin', 'viewer'] as const;
+export const isAdminRole = (role: unknown) => role === 'admin' || role === 'super_admin';
 
 export interface AccountGrant {
   workspaceId: string;
@@ -137,14 +144,22 @@ export async function requireUser(req: FastifyRequest, reply: FastifyReply) {
   if (!req.user) return reply.code(401).send({ error: 'login required' });
 }
 
-/** onRequest hook: admins only. */
+/** onRequest hook: admins (and super admins) only. */
 export async function requireAdmin(req: FastifyRequest, reply: FastifyReply) {
   req.user = await loadUser(req);
   if (!req.user) return reply.code(401).send({ error: 'login required' });
-  if (req.user.role !== 'admin') return reply.code(403).send({ error: 'admin role required' });
+  if (!isAdminRole(req.user.role)) return reply.code(403).send({ error: 'admin role required' });
 }
 
-export const isAdmin = (req: FastifyRequest) => req.user?.role === 'admin';
+/** onRequest hook: super admins only. */
+export async function requireSuperAdmin(req: FastifyRequest, reply: FastifyReply) {
+  req.user = await loadUser(req);
+  if (!req.user) return reply.code(401).send({ error: 'login required' });
+  if (req.user.role !== 'super_admin') return reply.code(403).send({ error: 'super admin role required' });
+}
+
+export const isAdmin = (req: FastifyRequest) => isAdminRole(req.user?.role);
+export const isSuperAdmin = (req: FastifyRequest) => req.user?.role === 'super_admin';
 
 /** True when the user sees every workspace (admins, and viewers with "all communities"). */
 const seesAllWorkspaces = (req: FastifyRequest) => isAdmin(req) || req.user?.allWorkspaces !== false;

@@ -1,14 +1,15 @@
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type { Document } from 'mongodb';
 import { z } from 'zod';
-import { audit, hashPassword, requireAdmin } from '../auth.js';
+import { audit, hashPassword, isSuperAdmin, requireAdmin, ROLES } from '../auth.js';
 import { config } from '../config.js';
 import { bus } from '../events.js';
 import { col, db, deleteChannelData, deleteMessages, isDuplicateKey, nextId } from '../db/mongo.js';
 import { fileStore } from '../services/fileStore.js';
+import { type Namer, namerFor } from '../services/aliases.js';
 import { lookupMap } from '../services/messages.js';
 import { passwordSchema } from './auth.js';
-import { isOnline, ONLINE_MS } from './read.js';
+import { accountNames, isOnline, ONLINE_MS } from './read.js';
 
 const DAY_MS = 86_400_000;
 
@@ -17,7 +18,7 @@ const fileRetryBody = z.object({ status: z.enum(['failed', 'skipped']) });
 const userCreate = z.object({
   email: z.string().trim().toLowerCase().email().max(200),
   name: z.string().trim().max(200).optional(),
-  role: z.enum(['admin', 'viewer']).default('viewer'),
+  role: z.enum(ROLES).default('viewer'),
   password: passwordSchema,
 });
 const workspaceAccess = z.object({
@@ -30,7 +31,7 @@ const accountAccess = z.object({
 });
 const userPatch = z.object({
   name: z.string().trim().max(200).nullish(),
-  role: z.enum(['admin', 'viewer']).optional(),
+  role: z.enum(ROLES).optional(),
   isActive: z.boolean().optional(),
   password: passwordSchema.optional(),
 });
@@ -136,14 +137,49 @@ async function workspaceAccessUpdate(access: z.infer<typeof workspaceAccess>) {
   return { all_workspaces: access.allWorkspaces, workspace_ids: ids };
 }
 
-/** Keeps at least one active admin: true if changing `userId` as described would leave none. */
-async function wouldRemoveLastAdmin(userId: number, next: { role?: string; isActive?: boolean; deleted?: boolean }) {
+/**
+ * Keeps at least one active super admin (who is also an admin): true if changing `userId` as described would
+ * leave none.
+ */
+async function wouldRemoveLastSuperAdmin(userId: number, next: { role?: string; isActive?: boolean; deleted?: boolean }) {
   const [self, others] = await Promise.all([
-    col.appUsers.findOne({ id: userId, role: 'admin', is_active: true }),
-    col.appUsers.countDocuments({ id: { $ne: userId }, role: 'admin', is_active: true }),
+    col.appUsers.findOne({ id: userId, role: 'super_admin', is_active: true }),
+    col.appUsers.countDocuments({ id: { $ne: userId }, role: 'super_admin', is_active: true }),
   ]);
-  const losesAdmin = next.deleted || next.isActive === false || (next.role !== undefined && next.role !== 'admin');
-  return Boolean(self) && Boolean(losesAdmin) && others === 0;
+  const loses = next.deleted || next.isActive === false || (next.role !== undefined && next.role !== 'super_admin');
+  return Boolean(self) && Boolean(loses) && others === 0;
+}
+
+/**
+ * Admins manage viewers and admins; only super admins may create, change or remove super admins (or make
+ * someone one). Returns the error to send, or null when allowed.
+ */
+async function superAdminGuard(req: FastifyRequest, targetId: number | null, nextRole?: string): Promise<string | null> {
+  if (isSuperAdmin(req)) return null;
+  if (nextRole === 'super_admin') return 'only a super admin can grant the super admin role';
+  if (targetId !== null) {
+    const t = await col.appUsers.findOne({ id: targetId }, { projection: { role: 1 } });
+    if (t?.role === 'super_admin') return 'only a super admin can change a super admin';
+  }
+  return null;
+}
+
+/**
+ * Audit details as this admin may see them: a deleted message's sender under their custom name, and custom-name
+ * changes without the names for anyone but super admins.
+ */
+function maskAuditDetails(r: Document, namer: Namer): unknown {
+  const d = r.details as Document | null;
+  if (!d || namer.withOriginal) return d ?? null;
+  if (r.action === 'message.delete' && d.userId) {
+    const ws = String(r.target ?? '').split('/')[0];
+    return { ...d, user: namer.userName(ws, d.userId, d.user) };
+  }
+  if (String(r.action).startsWith('alias.') || r.action === 'workspace.update') {
+    const { name: _name, ...rest } = d;
+    return rest;
+  }
+  return d;
 }
 
 const csvCell = (v: unknown) => {
@@ -250,7 +286,7 @@ export async function adminRoutes(app: FastifyInstance) {
   // ---------------------------------------------------------------------------
   // File archive
   // ---------------------------------------------------------------------------
-  app.get('/files', async () => {
+  app.get('/files', async (req) => {
     const [byStatus, blobs, byKind, failures] = await Promise.all([
       col.messageFiles.aggregate([{ $group: { _id: '$status', n: { $sum: 1 } } }]).toArray(),
       col.fileBlobs.aggregate([{ $group: { _id: null, n: { $sum: 1 }, bytes: { $sum: '$size_bytes' } } }]).toArray(),
@@ -266,9 +302,10 @@ export async function adminRoutes(app: FastifyInstance) {
         .toArray(),
       col.messageFiles.find({ status: 'failed' }).sort({ id: -1 }).limit(20).toArray(),
     ]);
-    const [chans, msgs] = await Promise.all([
+    const [chans, msgs, namer] = await Promise.all([
       lookupMap('channels', failures.map((f) => ({ ws: f.workspace_id, id: f.channel_id }))),
       col.messages.find({ id: { $in: failures.map((f) => f.message_id) } }, { projection: { id: 1, ts: 1, sent_at: 1 } }).toArray(),
+      namerFor(req),
     ]);
     const msgBy = new Map(msgs.map((m) => [m.id, m]));
     const counts = Object.fromEntries(byStatus.map((r) => [r._id, r.n]));
@@ -287,7 +324,9 @@ export async function adminRoutes(app: FastifyInstance) {
         error: f.last_error ?? null,
         workspaceId: f.workspace_id,
         channelId: f.channel_id,
-        channelName: chans.get(k2(f.workspace_id, f.channel_id))?.name ?? null,
+        channelName: chans.has(k2(f.workspace_id, f.channel_id))
+          ? namer.channelName(f.workspace_id, f.channel_id, chans.get(k2(f.workspace_id, f.channel_id))!.type, chans.get(k2(f.workspace_id, f.channel_id))!.name)
+          : null,
         ts: msgBy.get(f.message_id)?.ts ?? null,
         sentAt: msgBy.get(f.message_id)?.sent_at ?? f.sent_at ?? null,
       })),
@@ -318,6 +357,8 @@ export async function adminRoutes(app: FastifyInstance) {
     const body = userCreate.parse(req.body);
     const access = workspaceAccess.optional().parse((req.body as { access?: unknown })?.access);
     const acctAccess = accountAccess.optional().parse((req.body as { accountAccess?: unknown })?.accountAccess);
+    const denied = await superAdminGuard(req, null, body.role);
+    if (denied) return reply.code(403).send({ error: denied });
     if (await col.appUsers.findOne({ email: body.email })) return reply.code(409).send({ error: 'a user with that email already exists' });
     const now = new Date();
     const doc: Document = {
@@ -351,6 +392,8 @@ export async function adminRoutes(app: FastifyInstance) {
   app.put<{ Params: { id: string } }>('/users/:id/accounts', async (req, reply) => {
     const id = Number(req.params.id);
     const access = accountAccess.parse(req.body);
+    const denied = await superAdminGuard(req, id);
+    if (denied) return reply.code(403).send({ error: denied });
     const u = await col.appUsers.findOneAndUpdate({ id }, { $set: { ...(await accountAccessUpdate(access)), updated_at: new Date() } }, { returnDocument: 'after' });
     if (!u) return reply.code(404).send({ error: 'user not found' });
     await audit(req, 'user.accounts', String(id), { allAccounts: access.allAccounts, accounts: access.accounts.map((x) => `${x.workspaceId}/${x.accountId}`) });
@@ -361,6 +404,8 @@ export async function adminRoutes(app: FastifyInstance) {
   app.put<{ Params: { id: string } }>('/users/:id/workspaces', async (req, reply) => {
     const id = Number(req.params.id);
     const access = workspaceAccess.parse(req.body);
+    const denied = await superAdminGuard(req, id);
+    if (denied) return reply.code(403).send({ error: denied });
     const u = await col.appUsers.findOneAndUpdate({ id }, { $set: { ...(await workspaceAccessUpdate(access)), updated_at: new Date() } }, { returnDocument: 'after' });
     if (!u) return reply.code(404).send({ error: 'user not found' });
     await audit(req, 'user.workspaces', String(id), access);
@@ -370,7 +415,9 @@ export async function adminRoutes(app: FastifyInstance) {
   app.patch<{ Params: { id: string } }>('/users/:id', async (req, reply) => {
     const id = Number(req.params.id);
     const body = userPatch.parse(req.body);
-    if (await wouldRemoveLastAdmin(id, body)) return reply.code(400).send({ error: 'there must be at least one active admin' });
+    const denied = await superAdminGuard(req, id, body.role);
+    if (denied) return reply.code(403).send({ error: denied });
+    if (await wouldRemoveLastSuperAdmin(id, body)) return reply.code(400).send({ error: 'there must be at least one active super admin' });
     const set: Document = { updated_at: new Date() };
     if (body.name !== undefined) set.name = body.name ?? null;
     if (body.role) set.role = body.role;
@@ -387,7 +434,9 @@ export async function adminRoutes(app: FastifyInstance) {
   app.delete<{ Params: { id: string } }>('/users/:id', async (req, reply) => {
     const id = Number(req.params.id);
     if (id === req.user!.id) return reply.code(400).send({ error: "you can't delete your own account" });
-    if (await wouldRemoveLastAdmin(id, { deleted: true })) return reply.code(400).send({ error: 'there must be at least one active admin' });
+    const denied = await superAdminGuard(req, id);
+    if (denied) return reply.code(403).send({ error: denied });
+    if (await wouldRemoveLastSuperAdmin(id, { deleted: true })) return reply.code(400).send({ error: 'there must be at least one active super admin' });
     const u = await col.appUsers.findOneAndDelete({ id });
     if (!u) return reply.code(404).send({ error: 'user not found' });
     await Promise.all([
@@ -404,8 +453,9 @@ export async function adminRoutes(app: FastifyInstance) {
   // ---------------------------------------------------------------------------
   // Collectors (extension installs) + remote commands
   // ---------------------------------------------------------------------------
-  app.get('/collectors', async () => {
+  app.get('/collectors', async (req) => {
     const collectors = await col.collectors.find({}).toArray();
+    const namer = await namerFor(req);
     const ids = collectors.map((k) => k.id);
     const pairs = collectors.filter((k) => k.workspace_id && k.account_user_id).map((k) => ({ ws: k.workspace_id, id: k.account_user_id }));
     const day = new Date(Date.now() - DAY_MS);
@@ -450,10 +500,11 @@ export async function adminRoutes(app: FastifyInstance) {
         status: k.status ?? 'active',
         notes: k.notes ?? null,
         workspaceId: k.workspace_id ?? null,
-        workspaceName: wsName.get(k.workspace_id) ?? null,
+        workspaceName: namer.workspaceName(k.workspace_id, wsName.get(k.workspace_id)),
+        workspaceOriginalName: namer.workspaceOriginal(k.workspace_id, wsName.get(k.workspace_id)),
         accountId: k.account_user_id ?? null,
-        accountName: a?.display_name ?? su?.display_name ?? null,
-        accountAvatar: a?.avatar_url ?? su?.avatar_url ?? null,
+        ...accountNames(namer, k.workspace_id, k.account_user_id, a?.display_name ?? su?.display_name ?? null),
+        accountAvatar: namer.userAvatar(k.workspace_id, k.account_user_id, a?.avatar_url ?? su?.avatar_url ?? null),
         online: isOnline(k.last_seen_at) && k.status !== 'revoked',
         firstSeenAt: k.first_seen_at,
         lastSeenAt: k.last_seen_at,
@@ -557,20 +608,23 @@ export async function adminRoutes(app: FastifyInstance) {
   // ---------------------------------------------------------------------------
   // Content
   // ---------------------------------------------------------------------------
-  app.get('/workspaces', async () => {
-    const [workspaces, msgStats, chStats] = await Promise.all([
+  app.get('/workspaces', async (req) => {
+    const [workspaces, msgStats, chStats, namer] = await Promise.all([
       col.workspaces.find({}).toArray(),
       col.messages.aggregate([{ $group: { _id: '$workspace_id', n: { $sum: 1 }, oldest: { $min: '$sent_at' } } }]).toArray(),
       col.channels.aggregate([{ $group: { _id: '$workspace_id', n: { $sum: 1 } } }]).toArray(),
+      namerFor(req),
     ]);
     const msg = new Map(msgStats.map((s) => [s._id, s]));
     const ch = new Map(chStats.map((s) => [s._id, s.n]));
-    workspaces.sort((a, b) => Number(a.name == null) - Number(b.name == null) || byText(a.name ?? '', b.name ?? ''));
+    for (const w of workspaces) w.shown = namer.workspaceName(w.id, w.name);
+    workspaces.sort((a, b) => Number(a.shown == null) - Number(b.shown == null) || byText(a.shown ?? '', b.shown ?? ''));
     return workspaces.map((w) => ({
       id: w.id,
-      name: w.name ?? null,
-      domain: w.domain ?? null,
-      iconUrl: w.icon_url ?? null,
+      name: w.shown,
+      originalName: namer.workspaceOriginal(w.id, w.name),
+      domain: namer.workspaceDomain(w.id, w.domain),
+      iconUrl: namer.workspaceIcon(w.id, w.icon_url),
       retentionDays: w.retention_days ?? null,
       messageCount: msg.get(w.id)?.n ?? 0,
       channelCount: ch.get(w.id) ?? 0,
@@ -581,6 +635,8 @@ export async function adminRoutes(app: FastifyInstance) {
 
   app.patch<{ Params: { id: string } }>('/workspaces/:id', async (req, reply) => {
     const body = workspacePatch.parse(req.body);
+    // Admins only see custom names; changing the real one is for super admins (custom names: /admin/aliases).
+    if (body.name && !isSuperAdmin(req)) return reply.code(403).send({ error: 'only a super admin can rename a workspace' });
     const set: Document = { updated_at: new Date() };
     if (body.name) set.name = body.name;
     if (body.retentionDays !== undefined) set.retention_days = body.retentionDays;
@@ -619,6 +675,7 @@ export async function adminRoutes(app: FastifyInstance) {
   app.get<{ Querystring: { workspaceId?: string } }>('/accounts', async (req) => {
     const filter = req.query.workspaceId ? { workspace_id: req.query.workspaceId } : {};
     const accounts = await col.accounts.find(filter).toArray();
+    const namer = await namerFor(req);
     const [users, links, online] = await Promise.all([
       lookupMap('slackUsers', accounts.map((a) => ({ ws: a.workspace_id, id: a.user_id }))),
       col.channelAccounts
@@ -634,8 +691,9 @@ export async function adminRoutes(app: FastifyInstance) {
       return {
         workspaceId: a.workspace_id,
         id: a.user_id,
-        name: a.display_name ?? su?.display_name ?? null,
-        avatarUrl: a.avatar_url ?? su?.avatar_url ?? null,
+        name: namer.userName(a.workspace_id, a.user_id, a.display_name ?? su?.display_name ?? null),
+        originalName: namer.userOriginal(a.workspace_id, a.user_id, a.display_name ?? su?.display_name ?? null),
+        avatarUrl: namer.userAvatar(a.workspace_id, a.user_id, a.avatar_url ?? su?.avatar_url ?? null),
         isHidden: Boolean(a.is_hidden),
         online: onlineSet.has(key),
         channelCount: linkBy.get(key)?.n ?? 0,
@@ -681,9 +739,15 @@ export async function adminRoutes(app: FastifyInstance) {
     ]);
     const s = new Map(stats.map((x) => [x._id, x]));
     const l = new Map(links.map((x) => [x._id, x.n]));
+    const namer = await namerFor(req);
+    for (const c of channels) {
+      c.shown = namer.channelName(workspaceId, c.id, c.type, c.name);
+      c.original = namer.channelOriginal(workspaceId, c.id, c.type, c.name);
+    }
     const needle = q?.trim().toLowerCase() || null;
     const rows = channels
-      .filter((c) => !needle || lower(c.name).includes(needle) || c.id === q?.trim())
+      // The real or the custom name.
+      .filter((c) => !needle || lower(c.name).includes(needle) || lower(c.shown).includes(needle) || c.id === q?.trim())
       .filter((c) => {
         const n = s.get(c.id)?.n;
         if (!filter) return true;
@@ -695,7 +759,8 @@ export async function adminRoutes(app: FastifyInstance) {
       })
       .map((c) => ({
         id: c.id,
-        name: c.name,
+        name: c.shown as string,
+        originalName: c.original as string | undefined,
         type: c.type,
         isHidden: Boolean(c.is_hidden),
         captureExcluded: Boolean(c.capture_excluded),
@@ -778,7 +843,11 @@ export async function adminRoutes(app: FastifyInstance) {
     // Thread replies go with their parent.
     const replies = await col.messages.distinct('id', { workspace_id: m.workspace_id, channel_id: m.channel_id, thread_ts: m.ts });
     await deleteMessages({ id: { $in: [m.id, ...replies] } });
-    await audit(req, 'message.delete', `${m.workspace_id}/${m.channel_id}/${m.ts}`, { user: m.user_name ?? null, preview: String(m.text ?? '').slice(0, 200) });
+    await audit(req, 'message.delete', `${m.workspace_id}/${m.channel_id}/${m.ts}`, {
+      user: m.user_name ?? null,
+      userId: m.user_id ?? null,
+      preview: String(m.text ?? '').slice(0, 200),
+    });
     return { ok: true };
   });
 
@@ -795,7 +864,12 @@ export async function adminRoutes(app: FastifyInstance) {
       'Access-Control-Allow-Origin': req.headers.origin ?? '*',
       'Access-Control-Allow-Credentials': 'true',
     });
-    const cols = ['workspace_id', 'channel_id', 'channel_name', 'channel_type', 'ts', 'sent_at', 'thread_ts', 'user_id', 'user_name', 'text', 'reply_count', 'is_edited', 'is_bot', 'reactions', 'files'];
+    // Names are the custom ones (aliases); super admins also get the real ones in *_original_name columns.
+    const namer = await namerFor(req);
+    const cols = [
+      'workspace_id', 'channel_id', 'channel_name', 'channel_type', 'ts', 'sent_at', 'thread_ts', 'user_id', 'user_name', 'text', 'reply_count',
+      'is_edited', 'is_bot', 'reactions', 'files', ...(namer.withOriginal ? ['channel_original_name', 'user_original_name'] : []),
+    ];
     res.write(q.format === 'csv' ? `﻿${cols.join(',')}\n` : '[\n');
     const filter: Document = { workspace_id: q.workspaceId };
     if (q.channelId) filter.channel_id = q.channelId;
@@ -821,16 +895,18 @@ export async function adminRoutes(app: FastifyInstance) {
       const rows = page.map((m) => {
         const c = chans.get(k2(m.workspace_id, m.channel_id));
         const su = m.user_id ? users.get(k2(m.workspace_id, m.user_id)) : undefined;
+        const realUser = m.user_name ?? su?.display_name ?? su?.real_name ?? null;
         return {
           workspace_id: m.workspace_id,
           channel_id: m.channel_id,
-          channel_name: c?.name ?? null,
+          channel_name: c ? namer.channelName(m.workspace_id, m.channel_id, c.type, c.name) : null,
           channel_type: c?.type ?? null,
           ts: m.ts,
           sent_at: m.sent_at,
           thread_ts: m.thread_ts ?? null,
           user_id: m.user_id ?? null,
-          user_name: m.user_name ?? su?.display_name ?? su?.real_name ?? null,
+          user_name: namer.userName(m.workspace_id, m.user_id, realUser),
+          ...(namer.withOriginal ? { channel_original_name: c?.name ?? null, user_original_name: realUser } : {}),
           text: m.text ?? '',
           reply_count: m.reply_count ?? 0,
           is_edited: Boolean(m.is_edited),
@@ -863,12 +939,13 @@ export async function adminRoutes(app: FastifyInstance) {
     if (req.query.action) filter.action = { $regex: `^${req.query.action.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}` };
     if (req.query.before) filter.id = { $lt: Number(req.query.before) };
     const rows = await col.auditLog.find(filter).sort({ id: -1 }).limit(limit).toArray();
+    const namer = await namerFor(req);
     return rows.map((r) => ({
       id: r.id,
       userEmail: r.user_email ?? null,
       action: r.action,
       target: r.target ?? null,
-      details: r.details ?? null,
+      details: maskAuditDetails(r, namer),
       createdAt: r.created_at,
     }));
   });

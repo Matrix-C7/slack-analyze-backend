@@ -23,6 +23,9 @@ export const config = {
   cookieSameSite: process.env.COOKIE_SAMESITE === 'none' ? 'none' : 'lax',
   // Render and other reverse proxies. Needed so req.ip is the client, not the proxy.
   trustProxy: process.env.TRUST_PROXY === 'true',
+  // Public URL of this API (e.g. https://slack-analyze-backend.onrender.com), used in links to custom photos.
+  // Optional: without it the URL comes from the request (set TRUST_PROXY=true behind a proxy).
+  publicUrl: (process.env.PUBLIC_URL ?? '').replace(/\/+$/, ''),
   files: {
     // Where downloaded Slack files are kept: 'gdrive' (a personal Google Drive) or 'local' (disk, for development).
     storage: (process.env.FILE_STORAGE ?? 'gdrive') as 'gdrive' | 'local',

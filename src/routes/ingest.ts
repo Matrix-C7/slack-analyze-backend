@@ -133,6 +133,7 @@ export async function ingestRoutes(app: FastifyInstance) {
         workspaceId: body.workspace.id,
         channelId: body.channel.id,
         channelName: body.channel.name,
+        channelType: body.channel.type,
         inserted: result.inserted,
         updated: result.updated,
         newestTs: result.newestTs,
@@ -154,11 +155,12 @@ export async function ingestRoutes(app: FastifyInstance) {
     const body = ingestReactionsBody.parse(req.body);
     const changed = await ingestReactions(body);
     for (const [channelId, c] of changed) {
-      const ch = await col.channels.findOne({ workspace_id: body.workspace.id, id: channelId }, { projection: { name: 1 } });
+      const ch = await col.channels.findOne({ workspace_id: body.workspace.id, id: channelId }, { projection: { name: 1, type: 1 } });
       bus.emitMessages({
         workspaceId: body.workspace.id,
         channelId,
         channelName: (ch?.name as string | undefined) ?? channelId,
+        channelType: (ch?.type as string | undefined) ?? 'unknown',
         inserted: 0,
         updated: c.updated,
         newestTs: c.newestTs,

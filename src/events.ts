@@ -4,6 +4,7 @@ export interface MessagesIngestedEvent {
   workspaceId: string;
   channelId: string;
   channelName: string;
+  channelType: string;
   inserted: number;
   updated: number;
   newestTs: string | null;

@@ -3,6 +3,7 @@ import type { Document } from 'mongodb';
 import { z } from 'zod';
 import { accountScopeFilter, and, requireUser, viewableAccountId, visibleFilter } from '../auth.js';
 import { col } from '../db/mongo.js';
+import { namerFor } from '../services/aliases.js';
 import { lookupMap } from '../services/messages.js';
 
 const isoDate = z.string().date();
@@ -138,9 +139,10 @@ export async function analyticsRoutes(app: FastifyInstance) {
 
     // Channel names and types (top channels, messages by conversation type) and people's names.
     const chPairs = (f.byChannel as Document[]).map((c) => ({ ws: c._id.ws, id: c._id.ch }));
-    const [channels, people] = await Promise.all([
+    const [channels, people, namer] = await Promise.all([
       lookupMap('channels', chPairs),
       lookupMap('slackUsers', (f.topUsers as Document[]).map((u) => ({ ws: u.ws, id: u._id }))),
+      namerFor(req),
     ]);
     const chan = (ws: string, ch: string) => channels.get(`${ws}\u0000${ch}`);
     const byType = new Map<string, number>();
@@ -173,14 +175,16 @@ export async function analyticsRoutes(app: FastifyInstance) {
       topChannels: (f.topChannels as Document[]).map((c) => ({
         workspaceId: c._id.ws,
         id: c._id.ch,
-        name: chan(c._id.ws, c._id.ch)?.name ?? c._id.ch,
+        name: namer.channelName(c._id.ws, c._id.ch, chan(c._id.ws, c._id.ch)?.type, chan(c._id.ws, c._id.ch)?.name),
+        originalName: namer.channelOriginal(c._id.ws, c._id.ch, chan(c._id.ws, c._id.ch)?.type, chan(c._id.ws, c._id.ch)?.name),
         type: chan(c._id.ws, c._id.ch)?.type ?? 'unknown',
         messages: c.messages,
         users: c.users,
       })),
       topUsers: (f.topUsers as Document[]).map((u) => {
         const su = people.get(`${u.ws}\u0000${u._id}`);
-        return { id: u._id, name: u.name ?? su?.display_name ?? su?.real_name ?? null, messages: u.messages, channels: u.channels };
+        const real = u.name ?? su?.display_name ?? su?.real_name ?? null;
+        return { id: u._id, name: namer.userName(u.ws, u._id, real), originalName: namer.userOriginal(u.ws, u._id, real), messages: u.messages, channels: u.channels };
       }),
       heatmap: (f.heatmap as Document[]).map((h) => ({ dow: h._id.dow, hour: h._id.hour, messages: h.messages })),
       topReactions: (f.reactions as Document[]).map((r) => ({ emoji: r._id, count: r.count })),

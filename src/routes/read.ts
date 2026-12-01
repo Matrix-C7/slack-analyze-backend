@@ -3,7 +3,8 @@ import type { Document } from 'mongodb';
 import { z } from 'zod';
 import { accountVisible, and, canSeeWorkspace, requireUser, viewableAccountId, visibleChannelFilter, visibleFilter, workspaceFilter } from '../auth.js';
 import { col } from '../db/mongo.js';
-import { hydrateMessages, lookupMap, topLevelFilter } from '../services/messages.js';
+import { type Namer, namerFor } from '../services/aliases.js';
+import { hydrateMessages as hydrate, lookupMap, topLevelFilter } from '../services/messages.js';
 
 const tsParam = z.string().regex(/^\d{9,11}\.\d{1,6}$/);
 
@@ -54,12 +55,13 @@ async function peopleIndex(workspaceId: string): Promise<PersonLookup> {
 
 /**
  * People a DM or group DM is named after, with their Slack photo when we have one.
- * The sidebar name is already "Kamil" or "Kamil, renato"; match each part to slack_users.
+ * The sidebar name is already "Kamil" or "Kamil, renato" (real names); match each part to slack_users, then
+ * show each person under their custom name / photo when they have one.
  */
-function channelPeers(c: Document, name: string, people: PersonLookup) {
+function channelPeers(c: Document, name: string, people: PersonLookup, namer: Namer) {
   if (c.type !== 'dm' && c.type !== 'group_dm') return [];
   const seen = new Set<string>();
-  const out: { name: string; avatarUrl: string | null }[] = [];
+  const out: { name: string; originalName?: string; avatarUrl: string | null }[] = [];
   for (const raw of name.split(',')) {
     const part = raw.trim();
     if (!part || seen.has(part.toLowerCase())) continue;
@@ -67,13 +69,19 @@ function channelPeers(c: Document, name: string, people: PersonLookup) {
     const match = [...(people.byName.get(part.toLowerCase()) ?? [])].sort(
       (a, b) => Number(!a.avatar_url) - Number(!b.avatar_url) || byText(a.id, b.id),
     )[0];
-    out.push({ name: match?.display_name ?? match?.real_name ?? part, avatarUrl: match?.avatar_url ?? null });
+    const real = match?.display_name ?? match?.real_name ?? part;
+    const shown = match ? (namer.userName(c.workspace_id, match.id, real) ?? real) : namer.personByName(c.workspace_id, part);
+    out.push({
+      name: shown,
+      originalName: namer.withOriginal && shown !== real ? real : undefined,
+      avatarUrl: namer.userAvatar(c.workspace_id, match?.id, match?.avatar_url ?? null),
+    });
   }
   return out.sort((a, b) => byText(a.name, b.name));
 }
 
 /** Accounts (with names) for channel_accounts links, leaving out accounts this user may not see. */
-async function accountCredits(req: FastifyRequest, links: Document[]) {
+async function accountCredits(req: FastifyRequest, links: Document[], namer: Namer) {
   const pairs = links.map((l) => ({ ws: l.workspace_id, id: l.account_user_id }));
   const [accounts, users] = await Promise.all([
     pairs.length ? col.accounts.find({ $or: pairs.map((p) => ({ workspace_id: p.ws, user_id: p.id })) }).toArray() : [],
@@ -84,8 +92,18 @@ async function accountCredits(req: FastifyRequest, links: Document[]) {
     const a = acc.get(`${l.workspace_id}\u0000${l.account_user_id}`);
     if (!a || !accountVisible(req, a as never)) return null;
     const su = users.get(`${a.workspace_id}\u0000${a.user_id}`);
-    return { id: a.user_id as string, name: (a.display_name ?? su?.display_name ?? a.user_id) as string };
+    const real = (a.display_name ?? su?.display_name ?? a.user_id) as string;
+    return {
+      id: a.user_id as string,
+      name: namer.userName(a.workspace_id, a.user_id, real) ?? real,
+      originalName: namer.userOriginal(a.workspace_id, a.user_id, real),
+    };
   };
+}
+
+/** accountName (+ accountOriginalName for super admins) of a Slack account shown in browser / sync lists. */
+export function accountNames(namer: Namer, ws: string, accountId: string | null | undefined, real: string | null) {
+  return { accountName: namer.userName(ws, accountId, real), accountOriginalName: namer.userOriginal(ws, accountId, real) };
 }
 
 function groupBy<T>(items: T[], key: (t: T) => string): Map<string, T[]> {
@@ -106,13 +124,16 @@ export async function readRoutes(app: FastifyInstance) {
     ]);
     const msg = new Map(msgStats.map((s) => [s._id, s]));
     const ch = new Map(chStats.map((s) => [s._id, s.n]));
-    // Named workspaces first, by name; then by id.
-    workspaces.sort((a, b) => Number(a.name == null) - Number(b.name == null) || byText(a.name ?? '', b.name ?? '') || byText(a.id, b.id));
+    const namer = await namerFor(req);
+    for (const w of workspaces) w.shown = namer.workspaceName(w.id, w.name);
+    // Named workspaces first, by (shown) name; then by id.
+    workspaces.sort((a, b) => Number(a.shown == null) - Number(b.shown == null) || byText(a.shown ?? '', b.shown ?? '') || byText(a.id, b.id));
     return workspaces.map((w) => ({
       id: w.id,
-      name: w.name ?? null,
-      domain: w.domain ?? null,
-      iconUrl: w.icon_url ?? null,
+      name: w.shown,
+      originalName: namer.workspaceOriginal(w.id, w.name),
+      domain: namer.workspaceDomain(w.id, w.domain),
+      iconUrl: namer.workspaceIcon(w.id, w.icon_url),
       channelCount: ch.get(w.id) ?? 0,
       messageCount: msg.get(w.id)?.n ?? 0,
       lastMessageAt: msg.get(w.id)?.last ?? null,
@@ -149,6 +170,7 @@ export async function readRoutes(app: FastifyInstance) {
         .toArray(),
       col.collectors.find({ workspace_id: { $in: wsIds } }).sort({ last_seen_at: -1 }).toArray(),
     ]);
+    const namer = await namerFor(req);
     const k = (ws: string, a: string) => `${ws}\u0000${a}`;
     const wsName = new Map(workspaces.map((w) => [w.id, w.name ?? null]));
     const linkStats = new Map(links.map((l) => [k(l._id.ws, l._id.a), l]));
@@ -166,12 +188,15 @@ export async function readRoutes(app: FastifyInstance) {
         lastSeenAt: c.last_seen_at,
         online: isOnline(c.last_seen_at),
       }));
+      const realName = a.display_name ?? su?.display_name ?? null;
       return {
         workspaceId: a.workspace_id,
-        workspaceName: wsName.get(a.workspace_id) ?? null,
+        workspaceName: namer.workspaceName(a.workspace_id, wsName.get(a.workspace_id)),
+        workspaceOriginalName: namer.workspaceOriginal(a.workspace_id, wsName.get(a.workspace_id)),
         id: a.user_id,
-        name: a.display_name ?? su?.display_name ?? null,
-        avatarUrl: a.avatar_url ?? su?.avatar_url ?? null,
+        name: namer.userName(a.workspace_id, a.user_id, realName),
+        originalName: namer.userOriginal(a.workspace_id, a.user_id, realName),
+        avatarUrl: namer.userAvatar(a.workspace_id, a.user_id, a.avatar_url ?? su?.avatar_url ?? null),
         isHidden: Boolean(a.is_hidden),
         firstSeenAt: a.first_seen_at,
         lastSeenAt: a.last_seen_at,
@@ -200,6 +225,7 @@ export async function readRoutes(app: FastifyInstance) {
     const cursor = {
       $ifNull: [{ $let: { vars: { hit: { $first: { $filter: { input: { $literal: reads.map((r) => ({ c: r.channel_id, ts: r.last_read_ts })) }, cond: { $eq: ['$$this.c', '$channel_id'] } } } } }, in: '$$hit.ts' } }, ''],
     };
+    const namer = await namerFor(req);
     const [stats, people, credit] = await Promise.all([
       col.messages
         .aggregate([
@@ -217,17 +243,19 @@ export async function readRoutes(app: FastifyInstance) {
         ])
         .toArray(),
       peopleIndex(workspaceId),
-      accountCredits(req, links),
+      accountCredits(req, links, namer),
     ]);
     const statsBy = new Map(stats.map((s) => [s._id, s]));
 
     const rows = channels.map((c) => {
       const cl = linksBy.get(c.id) ?? [];
       const name = channelName(c, cl, accountId);
+      const shown = namer.channelName(workspaceId, c.id, c.type, name);
       const s = statsBy.get(c.id);
       return {
         id: c.id,
-        name,
+        name: shown,
+        originalName: namer.channelOriginal(workspaceId, c.id, c.type, name),
         type: c.type,
         topic: c.topic ?? null,
         isArchived: Boolean(c.is_archived),
@@ -236,11 +264,11 @@ export async function readRoutes(app: FastifyInstance) {
         lastSyncedAt: c.last_synced_at ?? null,
         messageCount: s?.n ?? 0,
         unreadCount: s?.unread ?? 0,
-        peers: channelPeers(c, name, people),
+        peers: channelPeers(c, name, people, namer),
         firstMessageAt: s?.first ?? null,
         lastMessageAt: s?.last ?? null,
         accounts: cl.map(credit).filter((x) => x !== null).sort((a, b) => byText(a.name, b.name)),
-        _sort: lower(c.name),
+        _sort: lower(shown),
       };
     });
     return rows.sort((a, b) => byText(a._sort, b._sort)).map(({ _sort, ...r }) => r);
@@ -260,11 +288,13 @@ export async function readRoutes(app: FastifyInstance) {
         col.messages.distinct('user_id', f),
         peopleIndex(workspaceId),
       ]);
-      const credit = await accountCredits(req, links);
+      const namer = await namerFor(req);
+      const credit = await accountCredits(req, links, namer);
       const name = channelName(c, links, accountId);
       return {
         id: c.id,
-        name,
+        name: namer.channelName(workspaceId, c.id, c.type, name),
+        originalName: namer.channelOriginal(workspaceId, c.id, c.type, name),
         type: c.type,
         topic: c.topic ?? null,
         reachedStart: Boolean(c.reached_start),
@@ -272,7 +302,7 @@ export async function readRoutes(app: FastifyInstance) {
         messageCount: stats[0]?.n ?? 0,
         memberCount: members.filter((u) => u != null).length,
         firstMessageAt: stats[0]?.first ?? null,
-        peers: channelPeers(c, name, people),
+        peers: channelPeers(c, name, people, namer),
         accounts: links.map(credit).filter((x) => x !== null).sort((a, b) => byText(a.name, b.name)),
       };
     },
@@ -308,6 +338,8 @@ export async function readRoutes(app: FastifyInstance) {
     const { workspaceId, channelId } = req.params;
     const q = messagesQuery.parse(req.query);
     const base = and({ workspace_id: workspaceId, channel_id: channelId }, await visibleFilter(req), topLevelFilter);
+    const namer = await namerFor(req);
+    const hydrateMessages = (docs: Document[]) => hydrate(docs, namer);
 
     const older = async (cursor: string | null, n: number, inclusive = false) => {
       const f = cursor ? and(base, { ts: { [inclusive ? '$lte' : '$lt']: cursor } }) : base;
@@ -339,7 +371,7 @@ export async function readRoutes(app: FastifyInstance) {
       .find(and({ workspace_id: workspaceId, channel_id: channelId, thread_ts: ts, ts: { $ne: ts } }, await visibleFilter(req)))
       .sort({ ts: 1 })
       .toArray();
-    return hydrateMessages(rows);
+    return hydrate(rows, await namerFor(req));
   });
 
   app.get<{ Querystring: { workspaceId?: string; q?: string; limit?: string } }>('/users', async (req, reply) => {
@@ -348,7 +380,12 @@ export async function readRoutes(app: FastifyInstance) {
     if (!canSeeWorkspace(req, workspaceId)) return [];
     const limit = Math.min(Number(req.query.limit ?? 200) || 200, 1000);
     const filter: Document = { workspace_id: workspaceId };
-    if (q) filter.display_name = { $regex: q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), $options: 'i' };
+    const namer = await namerFor(req);
+    if (q) {
+      // The real name or the custom name.
+      const renamed = namer.idsMatching('user', q.toLowerCase(), workspaceId).map((x) => x.id);
+      filter.$or = [{ display_name: { $regex: q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), $options: 'i' } }, { id: { $in: renamed } }];
+    }
     const [users, counts] = await Promise.all([
       col.slackUsers.find(filter).toArray(),
       col.messages.aggregate([{ $match: { workspace_id: workspaceId } }, { $group: { _id: '$user_id', n: { $sum: 1 } } }]).toArray(),
@@ -357,8 +394,9 @@ export async function readRoutes(app: FastifyInstance) {
     return users
       .map((u) => ({
         id: u.id,
-        displayName: u.display_name ?? null,
-        avatarUrl: u.avatar_url ?? null,
+        displayName: namer.userName(workspaceId, u.id, u.display_name ?? null),
+        originalName: namer.userOriginal(workspaceId, u.id, u.display_name ?? null),
+        avatarUrl: namer.userAvatar(workspaceId, u.id, u.avatar_url ?? null),
         isBot: Boolean(u.is_bot),
         firstSeenAt: u.first_seen_at ?? null,
         lastSeenAt: u.last_seen_at ?? null,
@@ -378,6 +416,7 @@ export async function readRoutes(app: FastifyInstance) {
       lookupMap('slackUsers', pairs),
       col.syncRuns.aggregate([{ $group: { _id: '$collector_id', n: { $sum: 1 }, received: { $sum: '$messages_received' } } }]).toArray(),
     ]);
+    const namer = await namerFor(req);
     const wsName = new Map(workspaces.map((w) => [w.id, w.name ?? null]));
     const acc = new Map(accounts.map((a) => [`${a.workspace_id}\u0000${a.user_id}`, a]));
     const runBy = new Map(runs.map((r) => [r._id, r]));
@@ -390,9 +429,10 @@ export async function readRoutes(app: FastifyInstance) {
         browser: k.browser ?? null,
         version: k.extension_version ?? null,
         workspaceId: k.workspace_id ?? null,
-        workspaceName: wsName.get(k.workspace_id) ?? null,
+        workspaceName: namer.workspaceName(k.workspace_id, wsName.get(k.workspace_id)),
+        workspaceOriginalName: namer.workspaceOriginal(k.workspace_id, wsName.get(k.workspace_id)),
         accountId: k.account_user_id ?? null,
-        accountName: a?.display_name ?? users.get(`${k.workspace_id}\u0000${k.account_user_id}`)?.display_name ?? null,
+        ...accountNames(namer, k.workspace_id, k.account_user_id, a?.display_name ?? users.get(`${k.workspace_id}\u0000${k.account_user_id}`)?.display_name ?? null),
         online: isOnline(k.last_seen_at),
         firstSeenAt: k.first_seen_at,
         lastSeenAt: k.last_seen_at,
@@ -415,6 +455,7 @@ export async function readRoutes(app: FastifyInstance) {
       lookupMap('slackUsers', pairs),
       col.collectors.find({ id: { $in: [...new Set(runs.map((r) => r.collector_id).filter(Boolean))] } }).toArray(),
     ]);
+    const namer = await namerFor(req);
     const wsName = new Map(workspaces.map((w) => [w.id, w.name ?? null]));
     const acc = new Map(accounts.map((a) => [`${a.workspace_id}\u0000${a.user_id}`, a]));
     const kBy = new Map(collectors.map((k) => [k.id, k]));
@@ -424,14 +465,17 @@ export async function readRoutes(app: FastifyInstance) {
       .slice(0, limit)
       .map(({ r, a }) => {
         const k = r.collector_id ? kBy.get(r.collector_id) : undefined;
+        const ch = r.channel_id ? channels.get(`${r.workspace_id}\u0000${r.channel_id}`) : undefined;
         return {
           id: r.id,
           workspaceId: r.workspace_id,
-          workspaceName: wsName.get(r.workspace_id) ?? null,
+          workspaceName: namer.workspaceName(r.workspace_id, wsName.get(r.workspace_id)),
+          workspaceOriginalName: namer.workspaceOriginal(r.workspace_id, wsName.get(r.workspace_id)),
           channelId: r.channel_id ?? null,
-          channelName: r.channel_id ? (channels.get(`${r.workspace_id}\u0000${r.channel_id}`)?.name ?? null) : null,
+          channelName: r.channel_id && ch ? namer.channelName(r.workspace_id, r.channel_id, ch.type, ch.name) : null,
+          channelOriginalName: r.channel_id && ch ? namer.channelOriginal(r.workspace_id, r.channel_id, ch.type, ch.name) : undefined,
           accountId: r.account_user_id ?? null,
-          accountName: a?.display_name ?? users.get(`${r.workspace_id}\u0000${r.account_user_id}`)?.display_name ?? null,
+          ...accountNames(namer, r.workspace_id, r.account_user_id, a?.display_name ?? users.get(`${r.workspace_id}\u0000${r.account_user_id}`)?.display_name ?? null),
           collectorId: r.collector_id ?? null,
           collectorLabel: k?.label ?? null,
           browser: k?.browser ?? null,

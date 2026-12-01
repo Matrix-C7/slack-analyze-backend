@@ -1,5 +1,6 @@
 import type { Document } from 'mongodb';
 import { col } from '../db/mongo.js';
+import type { Namer } from './aliases.js';
 
 const key = (ws: string, id: string) => `${ws}\u0000${id}`;
 
@@ -17,8 +18,9 @@ export const userName = (u: Document | undefined) => u?.display_name ?? u?.real_
 /**
  * Turns message documents into the shape the frontend expects: channel name/type, sender name and photo
  * (live capture often stores the user id only; the name captured earlier still applies), reactions and files.
+ * Names and photos go through the custom names (aliases); super admins also get the real ones.
  */
-export async function hydrateMessages(docs: Document[]): Promise<Record<string, unknown>[]> {
+export async function hydrateMessages(docs: Document[], namer: Namer): Promise<Record<string, unknown>[]> {
   if (!docs.length) return [];
   const [channels, users, files] = await Promise.all([
     lookupMap('channels', docs.map((m) => ({ ws: m.workspace_id, id: m.channel_id }))),
@@ -47,13 +49,15 @@ export async function hydrateMessages(docs: Document[]): Promise<Record<string, 
       id: m.id,
       workspaceId: m.workspace_id,
       channelId: m.channel_id,
-      channelName: c?.name ?? m.channel_id,
+      channelName: namer.channelName(m.workspace_id, m.channel_id, c?.type, c?.name),
+      channelOriginalName: namer.channelOriginal(m.workspace_id, m.channel_id, c?.type, c?.name),
       channelType: c?.type ?? 'unknown',
       ts: m.ts,
       sentAt: m.sent_at,
       userId: m.user_id ?? null,
-      userName: m.user_name ?? userName(u),
-      avatarUrl: m.avatar_url ?? u?.avatar_url ?? null,
+      userName: namer.userName(m.workspace_id, m.user_id, m.user_name ?? userName(u)),
+      userOriginalName: namer.userOriginal(m.workspace_id, m.user_id, m.user_name ?? userName(u)),
+      avatarUrl: namer.userAvatar(m.workspace_id, m.user_id, m.avatar_url ?? u?.avatar_url ?? null),
       text: m.text ?? '',
       threadTs: m.thread_ts ?? null,
       replyCount: m.reply_count ?? 0,

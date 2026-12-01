@@ -3,6 +3,7 @@ import type { Document } from 'mongodb';
 import { z } from 'zod';
 import { accountScopeFilter, and, requireUser, viewableAccountId, visibleFilter } from '../auth.js';
 import { col } from '../db/mongo.js';
+import { type Namer, namerFor } from '../services/aliases.js';
 import { hydrateMessages, lookupMap } from '../services/messages.js';
 
 const csv = z
@@ -53,20 +54,38 @@ export function parseQuery(q: string): Term[][] {
   return groups.filter((g) => g.some((t) => !t.negate));
 }
 
-const fieldMatch = (p: string) => [{ text: { $regex: p, $options: 'i' } }, { user_name: { $regex: p, $options: 'i' } }];
+/**
+ * A word matches the text, the sender's real name, or a custom name (alias) of the sender, the conversation or the
+ * workspace, so searching either the real or the changed name finds the same messages.
+ */
+const fieldMatch = (p: string, namer: Namer) => [
+  { text: { $regex: p, $options: 'i' } },
+  { user_name: { $regex: p, $options: 'i' } },
+  ...namer.matchClauses(p),
+];
 
-function textFilter(groups: Term[][]): Document {
+function textFilter(groups: Term[][], namer: Namer): Document {
   const group = (terms: Term[]) => ({
-    $and: terms.map((t) => (t.negate ? { $nor: fieldMatch(t.pattern) } : { $or: fieldMatch(t.pattern) })),
+    $and: terms.map((t) => (t.negate ? { $nor: fieldMatch(t.pattern, namer) } : { $or: fieldMatch(t.pattern, namer) })),
   });
   return groups.length === 1 ? group(groups[0]) : { $or: groups.map(group) };
 }
 
-/** Relevance: words in the text count twice as much as in the sender's name; the whole query as a phrase adds a bonus. */
-function scoreExpr(groups: Term[][], whole: string): Document {
+/** A find-style clause ({ workspace_id, user_id }) as an aggregation boolean. */
+const clauseExpr = (c: Document) => ({ $and: Object.entries(c).map(([f, v]) => ({ $eq: [`$${f}`, v] })) });
+
+/**
+ * Relevance: words in the text count twice as much as in the sender's name (real or custom); the whole query as a
+ * phrase adds a bonus.
+ */
+function scoreExpr(groups: Term[][], whole: string, namer: Namer): Document {
   const hit = (field: string, p: string) => ({ $cond: [{ $regexMatch: { input: { $ifNull: [`$${field}`, ''] }, regex: p, options: 'i' } }, 1, 0] });
   const parts: Document[] = [{ $multiply: [hit('text', escapeRegex(whole)), 3] }];
-  for (const t of groups.flat().filter((x) => !x.negate)) parts.push({ $multiply: [hit('text', t.pattern), 2] }, hit('user_name', t.pattern));
+  for (const t of groups.flat().filter((x) => !x.negate)) {
+    parts.push({ $multiply: [hit('text', t.pattern), 2] }, hit('user_name', t.pattern));
+    const aliases = namer.matchClauses(t.pattern);
+    if (aliases.length) parts.push({ $cond: [{ $or: aliases.map(clauseExpr) }, 1, 0] });
+  }
   return { $add: parts };
 }
 
@@ -81,9 +100,10 @@ export async function searchRoutes(app: FastifyInstance) {
     const q = searchQuery.parse(req.query);
     const text = q.q.trim();
     const groups = text ? parseQuery(text) : [];
+    const namer = await namerFor(req);
 
     const filters: Document[] = [await visibleFilter(req)];
-    if (text) filters.push(groups.length ? textFilter(groups) : { _id: { $exists: false } });
+    if (text) filters.push(groups.length ? textFilter(groups, namer) : { _id: { $exists: false } });
     if (q.workspaceId) filters.push({ workspace_id: q.workspaceId });
     const accountId = await viewableAccountId(req, q.accountId);
     if (accountId) filters.push(await accountScopeFilter(accountId));
@@ -112,7 +132,7 @@ export async function searchRoutes(app: FastifyInstance) {
           $facet: {
             // Only the sort keys go through the sort, so a broad match doesn't hold whole messages in memory.
             page: [
-              { $project: { id: 1, sent_at: 1, ...(byRelevance ? { rank: scoreExpr(groups, text) } : {}) } },
+              { $project: { id: 1, sent_at: 1, ...(byRelevance ? { rank: scoreExpr(groups, text, namer) } : {}) } },
               { $sort: { ...sort, id: -1 } },
               { $skip: (q.page - 1) * q.pageSize },
               { $limit: q.pageSize },
@@ -150,15 +170,23 @@ export async function searchRoutes(app: FastifyInstance) {
       total: out.total[0]?.n ?? 0,
       page: q.page,
       pageSize: q.pageSize,
-      results: await hydrateMessages(docs),
+      results: await hydrateMessages(docs, namer),
       facets: {
         channels: out.channels.map((c: Document) => {
           const ch = channels.get(`${c._id.ws}\u0000${c._id.ch}`);
-          return { workspaceId: c._id.ws, id: c._id.ch, name: ch?.name ?? c._id.ch, type: ch?.type ?? 'unknown', count: c.n };
+          return {
+            workspaceId: c._id.ws,
+            id: c._id.ch,
+            name: namer.channelName(c._id.ws, c._id.ch, ch?.type, ch?.name),
+            originalName: namer.channelOriginal(c._id.ws, c._id.ch, ch?.type, ch?.name),
+            type: ch?.type ?? 'unknown',
+            count: c.n,
+          };
         }),
         users: out.users.map((u: Document) => {
           const su = u._id ? users.get(`${u.ws}\u0000${u._id}`) : undefined;
-          return { id: u._id ?? null, name: u.name ?? su?.display_name ?? su?.real_name ?? null, count: u.n };
+          const real = u.name ?? su?.display_name ?? su?.real_name ?? null;
+          return { id: u._id ?? null, name: namer.userName(u.ws, u._id, real), originalName: namer.userOriginal(u.ws, u._id, real), count: u.n };
         }),
         months: out.months.map((m: Document) => ({ month: m._id, count: m.n })),
       },

@@ -11,14 +11,14 @@ const loginBody = z.object({ email: emailSchema, password: z.string().min(1).max
 const setupBody = z.object({ email: emailSchema, name: z.string().trim().max(200).optional(), password: passwordSchema });
 const passwordBody = z.object({ currentPassword: z.string().min(1), newPassword: passwordSchema });
 
-const AVATAR_MAX_BYTES = 512 * 1024;
-const avatarBody = z.object({
+export const AVATAR_MAX_BYTES = 512 * 1024;
+export const avatarBody = z.object({
   type: z.enum(['image/png', 'image/jpeg', 'image/webp']),
   data: z.string().min(1).max(Math.ceil((AVATAR_MAX_BYTES * 4) / 3) + 8),
 });
 
 /** Checks the file signature matches the declared type. */
-function looksLike(b: Buffer, type: string): boolean {
+export function looksLike(b: Buffer, type: string): boolean {
   if (type === 'image/png') return b.length > 8 && b.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
   if (type === 'image/jpeg') return b.length > 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff;
   if (type === 'image/webp') return b.length > 12 && b.toString('ascii', 0, 4) === 'RIFF' && b.toString('ascii', 8, 12) === 'WEBP';
@@ -50,7 +50,7 @@ export async function authRoutes(app: FastifyInstance) {
       email: body.email,
       name: body.name || null,
       password_hash: hash,
-      role: 'admin',
+      role: 'super_admin',
       is_active: true,
       last_login_at: null,
       all_workspaces: true,

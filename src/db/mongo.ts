@@ -35,6 +35,8 @@ export const col = {
   deletedMessages: c('deleted_messages'),
   collectorCommands: c('collector_commands'),
   channelReads: c('channel_reads'),
+  /** Custom names / photos a super admin gave workspaces, conversations and people (see services/aliases.ts). */
+  aliases: c<{ _id: string } & Doc>('aliases'),
   /** Live reaction events already applied (de-duplicates the same event sent by several browsers). */
   reactionEvents: c<{ _id: string; created_at: Date }>('reaction_events'),
   /** Desktop apps that checked in (one per install), with the admin's update request for each. */
@@ -111,10 +113,23 @@ export async function ensureIndexes(): Promise<void> {
     ix(col.appReleases, [{ key: { version: 1 }, unique: true }]),
     ix(col.appNotifications, [{ key: { id: 1 }, unique: true }, { key: { created_at: -1 } }]),
     ix(col.appNotificationReceipts, [{ key: { notification_id: 1, install_id: 1 }, unique: true }, { key: { install_id: 1 } }]),
+    ix(col.aliases as unknown as Collection<Document>, [{ key: { avatar_key: 1 }, partialFilterExpression: { avatar_key: { $type: 'string' } } }]),
     ix(col.channelReads, [{ key: { app_user_id: 1, workspace_id: 1, channel_id: 1 }, unique: true }]),
     // Only needed while browsers may still send the same event: dropped after two days.
     ix(col.reactionEvents as unknown as Collection<Document>, [{ key: { created_at: 1 }, expireAfterSeconds: 2 * 86400 }]),
   ]);
+}
+
+/**
+ * The super admin role came after admin / viewer. When no active super admin exists (an older database), the
+ * longest-standing active admin becomes one, so someone can always manage custom names and other super admins.
+ */
+export async function ensureSuperAdmin(): Promise<number | null> {
+  if (await col.appUsers.findOne({ role: 'super_admin', is_active: true }, { projection: { _id: 1 } })) return null;
+  const first = await col.appUsers.find({ role: 'admin', is_active: true }, { projection: { id: 1 } }).sort({ id: 1 }).limit(1).next();
+  if (!first) return null;
+  await col.appUsers.updateOne({ id: first.id }, { $set: { role: 'super_admin', updated_at: new Date() } });
+  return Number(first.id);
 }
 
 /**

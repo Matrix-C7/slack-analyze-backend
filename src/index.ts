@@ -2,7 +2,8 @@ import cors from '@fastify/cors';
 import Fastify from 'fastify';
 import { ZodError } from 'zod';
 import { config } from './config.js';
-import { client, db, ensureIndexes } from './db/mongo.js';
+import { client, db, ensureIndexes, ensureSuperAdmin } from './db/mongo.js';
+import { aliasAdminRoutes, aliasAvatarRoutes } from './routes/aliases.js';
 import { adminRoutes } from './routes/admin.js';
 import { analyticsRoutes } from './routes/analytics.js';
 import { appAdminRoutes, appRoutes } from './routes/app.js';
@@ -39,6 +40,8 @@ await app.register(ingestRoutes, { prefix: '/api/ingest' });
 await app.register(authRoutes, { prefix: '/api/auth' });
 await app.register(adminRoutes, { prefix: '/api/admin' });
 await app.register(appAdminRoutes, { prefix: '/api/admin/app' });
+await app.register(aliasAdminRoutes, { prefix: '/api/admin/aliases' });
+await app.register(aliasAvatarRoutes, { prefix: '/api/alias-avatars' });
 await app.register(appRoutes, { prefix: '/api/app' });
 await app.register(readRoutes, { prefix: '/api' });
 await app.register(searchRoutes, { prefix: '/api' });
@@ -48,6 +51,8 @@ await app.register(fileRoutes, { prefix: '/api' });
 
 await client.connect();
 await ensureIndexes();
+const promoted = await ensureSuperAdmin();
+if (promoted) app.log.info({ userId: promoted }, 'no super admin yet: promoted the first admin');
 app.log.info({ db: config.mongodbDb }, 'MongoDB ready');
 
 app.log.info({ storage: fileStore.name, maxMb: Math.round(config.files.maxBytes / 1048576) }, 'file archive ready');
