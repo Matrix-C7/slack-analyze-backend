@@ -11,7 +11,7 @@ import { col } from '../db/mongo.js';
  * (`aliases`) and are swapped in when responses are built. Only super admins also get the real name
  * (`originalName` fields) to show as a tooltip.
  *
- * Document: { _id: 'kind:ws:id', kind, workspace_id, target_id, name, avatar, avatar_type, avatar_key, updated_at }
+ * Document: { _id: 'kind:ws:id', kind, workspace_id, target_id, name, avatar, avatar_type, avatar_key, avatar_hidden, updated_at }
  */
 export type AliasKind = 'workspace' | 'channel' | 'user';
 
@@ -19,6 +19,8 @@ export interface Alias {
   name: string | null;
   /** Random key of the uploaded photo / logo (changes on every upload, so it also busts caches). */
   avatarKey: string | null;
+  /** Photo switched off by a super admin: initials everywhere, neither the real nor a custom photo. */
+  avatarHidden: boolean;
 }
 
 interface AliasIndex {
@@ -46,8 +48,8 @@ async function build(): Promise<AliasIndex> {
   const docs = await col.aliases.find({}, { projection: { avatar: 0 } }).toArray();
   const index: AliasIndex = { workspaces: new Map(), channels: new Map(), users: new Map(), userByName: new Map(), named: [] };
   for (const d of docs) {
-    const a: Alias = { name: d.name || null, avatarKey: d.avatar_key || null };
-    if (!a.name && !a.avatarKey) continue;
+    const a: Alias = { name: d.name || null, avatarKey: d.avatar_key || null, avatarHidden: d.avatar_hidden === true };
+    if (!a.name && !a.avatarKey && !a.avatarHidden) continue;
     if (d.kind === 'workspace') index.workspaces.set(d.workspace_id, a);
     else if (d.kind === 'channel') index.channels.set(k(d.workspace_id, d.target_id), a);
     else if (d.kind === 'user') index.users.set(k(d.workspace_id, d.target_id), a);
@@ -159,9 +161,13 @@ export class Namer {
   userOriginal(wsId: string, userId: string | null | undefined, real: string | null | undefined): string | undefined {
     return this.original(this.userName(wsId, userId, real), real);
   }
-  /** Custom photo; a renamed person without one shows initials, since the real Slack photo gives them away. */
+  /**
+   * Custom photo; a renamed person without one shows initials, since the real Slack photo gives them away.
+   * A hidden photo always shows initials.
+   */
   userAvatar(wsId: string, userId: string | null | undefined, real: string | null | undefined): string | null {
     const a = userId ? this.a.users.get(k(wsId, userId)) : undefined;
+    if (a?.avatarHidden) return null;
     return this.avatarUrl(a) ?? (a?.name ? null : (real ?? null));
   }
 

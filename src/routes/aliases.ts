@@ -8,6 +8,7 @@ import { AVATAR_MAX_BYTES, avatarBody, looksLike } from './auth.js';
 
 const kindParam = z.enum(['workspace', 'channel', 'user']);
 const nameBody = z.object({ name: z.string().trim().max(200).nullable() });
+const visibilityBody = z.object({ hidden: z.boolean() });
 const targetsQuery = z.object({
   kind: kindParam,
   workspaceId: z.string().max(32).optional(),
@@ -38,9 +39,9 @@ async function targetExists(kind: AliasKind, ws: string, id: string): Promise<bo
   return Boolean(u || a);
 }
 
-/** Removes an alias document that no longer holds a name or a photo. */
+/** Removes an alias document that no longer holds a name, a photo or a hidden-photo setting. */
 async function dropIfEmpty(_id: string) {
-  await col.aliases.deleteOne({ _id, name: null, avatar_key: null });
+  await col.aliases.deleteOne({ _id, name: null, avatar_key: null, avatar_hidden: { $ne: true } });
 }
 
 /**
@@ -133,13 +134,19 @@ export async function aliasAdminRoutes(app: FastifyInstance) {
     const out = rows
       .map((r) => {
         const a = aliasBy.get(`${r.workspaceId}\u0000${r.id}`);
-        return { ...r, name: (a?.name as string | null) ?? null, avatarUrl: photo(a?.avatar_key), updatedAt: a?.updated_at ?? null };
+        return {
+          ...r,
+          name: (a?.name as string | null) ?? null,
+          avatarUrl: photo(a?.avatar_key),
+          avatarHidden: a?.avatar_hidden === true,
+          updatedAt: a?.updated_at ?? null,
+        };
       })
-      .filter((r) => q.filter === 'all' || r.name || r.avatarUrl)
+      .filter((r) => q.filter === 'all' || r.name || r.avatarUrl || r.avatarHidden)
       .filter((r) => !needle || lower(r.originalName).includes(needle) || lower(r.name).includes(needle) || lower(r.id) === needle)
       .sort(
         (a, b) =>
-          Number(!(a.name || a.avatarUrl)) - Number(!(b.name || b.avatarUrl)) ||
+          Number(!(a.name || a.avatarUrl || a.avatarHidden)) - Number(!(b.name || b.avatarUrl || b.avatarHidden)) ||
           (b.messageCount ?? 0) - (a.messageCount ?? 0) ||
           byText(lower(a.originalName ?? a.id), lower(b.originalName ?? b.id)),
       );
@@ -186,6 +193,28 @@ export async function aliasAdminRoutes(app: FastifyInstance) {
     invalidateAliases();
     await audit(req, 'alias.avatar', `${kind}:${ws}/${id}`);
     return { ok: true, avatarUrl: `${apiBase(req)}/api/alias-avatars/${key}` };
+  });
+
+  /** Show or hide a person's photo: hidden = initials for everyone (neither the real nor a custom photo). */
+  app.put<{ Params: Params }>('/:kind/:ws/:id/avatar-visibility', async (req, reply) => {
+    const kind = kindParam.parse(req.params.kind);
+    if (kind !== 'user') return reply.code(400).send({ error: 'only people have a photo to hide' });
+    const { ws, id } = req.params;
+    const { hidden } = visibilityBody.parse(req.body);
+    if (!(await targetExists(kind, ws, id))) return reply.code(404).send({ error: `${kind} not found` });
+    const _id = aliasId(kind, ws, id);
+    await col.aliases.updateOne(
+      { _id },
+      {
+        $set: { avatar_hidden: hidden, updated_at: new Date(), updated_by: req.user!.id },
+        $setOnInsert: { kind, workspace_id: ws, target_id: id, name: null, avatar_key: null },
+      },
+      { upsert: true },
+    );
+    if (!hidden) await dropIfEmpty(_id);
+    invalidateAliases();
+    await audit(req, hidden ? 'alias.avatar_hide' : 'alias.avatar_show', `${kind}:${ws}/${id}`);
+    return { ok: true, hidden };
   });
 
   /** Back to the real Slack photo / logo. */
