@@ -1,8 +1,10 @@
-import type { FastifyInstance } from 'fastify';
-import { Binary } from 'mongodb';
+import crypto from 'node:crypto';
+import type { FastifyInstance, FastifyReply } from 'fastify';
+import { Binary, type Document } from 'mongodb';
 import { z } from 'zod';
 import { audit, createSession, destroySession, hashPassword, loadUser, publicUser, requireUser, toSessionUser, verifyPassword } from '../auth.js';
 import { col, isDuplicateKey, nextId } from '../db/mongo.js';
+import { accountThrottle, ipThrottle, type Throttle, waitText } from '../services/loginThrottle.js';
 
 export const passwordSchema = z.string().min(8, 'at least 8 characters').max(200);
 const emailSchema = z.string().trim().toLowerCase().email().max(200);
@@ -26,10 +28,33 @@ export function looksLike(b: Buffer, type: string): boolean {
 }
 
 
-// Simple brute-force brake: after 10 failures from one IP, refuse logins for 15 minutes.
-const failures = new Map<string, { count: number; until: number }>();
-const LOCK_AFTER = 10;
-const LOCK_MS = 15 * 60_000;
+/**
+ * Checked instead of a real hash when the email doesn't exist (or the account is off), so the answer takes as long
+ * either way and doesn't reveal which emails have an account.
+ */
+const dummyHash = hashPassword(crypto.randomBytes(24).toString('hex'));
+
+function tooMany(reply: FastifyReply, waitMs: number, what: string) {
+  reply.header('Retry-After', String(Math.ceil(waitMs / 1000)));
+  return reply.code(429).send({ error: `Too many ${what}. Try again in ${waitText(waitMs)}.` });
+}
+
+/**
+ * Reserves one password check under every key, or returns the longest wait. All or nothing: a refused key gives the
+ * other reservations back.
+ */
+function reserve(keys: [Throttle, string][]): number {
+  const taken: [Throttle, string][] = [];
+  for (const [t, k] of keys) {
+    const wait = t.begin(k);
+    if (wait > 0) {
+      for (const [t2, k2] of taken) t2.release(k2);
+      return wait;
+    }
+    taken.push([t, k]);
+  }
+  return 0;
+}
 
 /** Login / logout / first-run setup for the dashboard. */
 export async function authRoutes(app: FastifyInstance) {
@@ -78,18 +103,31 @@ export async function authRoutes(app: FastifyInstance) {
 
   app.post('/login', async (req, reply) => {
     const body = loginBody.parse(req.body);
-    const f = failures.get(req.ip);
-    if (f && f.count >= LOCK_AFTER && f.until > Date.now()) {
-      return reply.code(429).send({ error: 'too many failed attempts, try again later' });
+    const ipKey = `ip:${req.ip}`;
+    const accountKey = `login:${body.email}`;
+    const wait = reserve([[ipThrottle, ipKey], [accountThrottle, accountKey]]);
+    if (wait > 0) return tooMany(reply, wait, 'failed sign-in attempts');
+
+    let ok = false;
+    let u: Document | null = null;
+    try {
+      u = await col.appUsers.findOne({ email: body.email });
+      const usable = !!u && u.is_active === true && typeof u.password_hash === 'string';
+      // Same work whether or not the account exists (no timing hint about which emails are registered).
+      const passwordOk = await verifyPassword(body.password, usable ? String(u!.password_hash) : await dummyHash);
+      ok = usable && passwordOk;
+    } catch (err) {
+      ipThrottle.release(ipKey);
+      accountThrottle.release(accountKey);
+      throw err;
     }
-    const u = await col.appUsers.findOne({ email: body.email });
-    const ok = u && u.is_active && (await verifyPassword(body.password, u.password_hash));
     if (!ok) {
-      const next = { count: (f && f.until > Date.now() ? f.count : 0) + 1, until: Date.now() + LOCK_MS };
-      failures.set(req.ip, next);
+      ipThrottle.failed(ipKey);
+      if (accountThrottle.failed(accountKey)) await audit(req, 'auth.login_locked', body.email, { ip: req.ip });
       return reply.code(401).send({ error: 'wrong email or password' });
     }
-    failures.delete(req.ip);
+    ipThrottle.succeeded(ipKey, false); // other people behind the same IP keep their count
+    accountThrottle.succeeded(accountKey);
     req.user = toSessionUser(u!);
     await createSession(req, reply, Number(u!.id));
     await audit(req, 'auth.login', String(u!.id));
@@ -109,10 +147,27 @@ export async function authRoutes(app: FastifyInstance) {
 
   app.post('/password', { onRequest: requireUser }, async (req, reply) => {
     const body = passwordBody.parse(req.body);
-    const u = await col.appUsers.findOne({ id: req.user!.id });
-    if (!u || !(await verifyPassword(body.currentPassword, u.password_hash))) {
+    // A stolen session must not be able to guess the current password and take the account over.
+    const ipKey = `ip:${req.ip}`;
+    const userKey = `password:${req.user!.id}`;
+    const wait = reserve([[ipThrottle, ipKey], [accountThrottle, userKey]]);
+    if (wait > 0) return tooMany(reply, wait, 'wrong current passwords');
+    let ok = false;
+    try {
+      const u = await col.appUsers.findOne({ id: req.user!.id });
+      ok = !!u && (await verifyPassword(body.currentPassword, String(u.password_hash)));
+    } catch (err) {
+      ipThrottle.release(ipKey);
+      accountThrottle.release(userKey);
+      throw err;
+    }
+    if (!ok) {
+      ipThrottle.failed(ipKey);
+      if (accountThrottle.failed(userKey)) await audit(req, 'auth.password_locked', String(req.user!.id), { ip: req.ip });
       return reply.code(400).send({ error: 'current password is wrong' });
     }
+    ipThrottle.succeeded(ipKey, false);
+    accountThrottle.succeeded(userKey);
     await col.appUsers.updateOne({ id: req.user!.id }, { $set: { password_hash: await hashPassword(body.newPassword), updated_at: new Date() } });
     await audit(req, 'auth.password_change', String(req.user!.id));
     return { ok: true };

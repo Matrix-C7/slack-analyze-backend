@@ -4,11 +4,11 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { Document } from 'mongodb';
 import { z } from 'zod';
 import { audit, requireAdmin, requireUser } from '../auth.js';
-import { col, nextId } from '../db/mongo.js';
+import { col, isDuplicateKey, nextId } from '../db/mongo.js';
 import { bus } from '../events.js';
 import { fileStore, tempDir } from '../services/fileStore.js';
 
@@ -84,7 +84,21 @@ const notificationBody = z.object({
   userIds: z.array(z.number().int().positive()).min(1).max(5000).nullable().default(null),
 });
 
-const releaseQuery = z.object({ version, notes: z.string().max(2000).default('') });
+/**
+ * The publisher's signature of "version + SHA-256" (ECDSA P-256, base64, made by tools/sign-release.cs in
+ * slack-analyze-app). The server only stores and forwards it: each app checks it with the public key built into it, so
+ * neither this server nor an admin account can get an unsigned program installed.
+ */
+const signature = z.string().trim().regex(/^[A-Za-z0-9+/]{40,200}={0,2}$/, 'signature must be base64 (made by tools/sign-release.cs)');
+const releaseQuery = z.object({ version, notes: z.string().max(2000).default(''), signature });
+
+/**
+ * Route guard: publishing versions, pushing updates and setting the apps' server can put a program on (or redirect)
+ * every PC, so they are for super admins only. Runs after the plugin's requireAdmin hook, which loads req.user.
+ */
+async function superOnly(req: FastifyRequest, reply: FastifyReply) {
+  if (req.user?.role !== 'super_admin') return reply.code(403).send({ error: 'only a super admin can do this' });
+}
 
 interface Policy {
   serverUrl: string;
@@ -115,6 +129,7 @@ const releaseView = (r: Document) => ({
   notes: r.notes ?? '',
   releasedAt: r.released_at,
   releasedBy: r.released_by ?? null,
+  signed: typeof r.signature === 'string' && r.signature.length > 0,
 });
 
 /** Streams the upload to a temp file while hashing it. */
@@ -190,6 +205,7 @@ export async function appRoutes(app: FastifyInstance) {
             sha256: rel.sha256,
             notes: rel.notes ?? '',
             url: `api/app/releases/${encodeURIComponent(String(rel.version))}/download`,
+            signature: rel.signature ?? null,
             mode: reqd.mode,
             postponeHours: reqd.postpone_hours ?? 0,
             requestedAt: reqd.requested_at,
@@ -303,7 +319,7 @@ export async function appAdminRoutes(app: FastifyInstance) {
 
   app.get('/policy', async () => readPolicy());
 
-  app.put('/policy', async (req) => {
+  app.put('/policy', { onRequest: superOnly }, async (req) => {
     const body = policyBody.parse(req.body);
     const value: Policy = { ...body, serverUrl: body.serverUrl.replace(/\/+$/, ''), updatedAt: new Date(), updatedBy: req.user!.email };
     await col.settings.updateOne({ _id: POLICY_ID }, { $set: { value } }, { upsert: true });
@@ -318,23 +334,35 @@ export async function appAdminRoutes(app: FastifyInstance) {
     return all.map(releaseView);
   });
 
-  /** Upload a release: the single-file SlackAnalyze.exe as application/octet-stream, ?version=1.2.3&notes=… */
-  app.post('/releases', { bodyLimit: RELEASE_MAX_BYTES }, async (req, reply) => {
+  /**
+   * Upload a release: the single-file SlackAnalyze.exe as application/octet-stream, ?version=1.2.3&notes=…&signature=…
+   * A version is published once: to replace it, delete it first (both super admin only, both audited).
+   */
+  app.post('/releases', { bodyLimit: RELEASE_MAX_BYTES, onRequest: superOnly }, async (req, reply) => {
     const q = releaseQuery.parse(req.query);
     if (!String(req.headers['content-type'] ?? '').startsWith('application/octet-stream')) return reply.code(415).send({ error: 'send the exe as application/octet-stream' });
+    const taken = () => reply.code(409).send({ error: `version ${q.version} is already published. Use a new version number, or delete ${q.version} first.` });
+    if (await col.appReleases.findOne({ version: q.version }, { projection: { _id: 1 } })) return taken();
     const { tempPath, sha256, size } = await spool(req.body as Readable);
     if (size < 1024 * 1024) {
       await fs.rm(tempPath, { force: true });
       return reply.code(400).send({ error: 'that file is too small to be the app' });
     }
     const key = await fileStore.put(sha256, tempPath, { size, mimeType: 'application/octet-stream' });
-    const doc = { version: q.version, sha256, size, storage_key: key, notes: q.notes, released_at: new Date(), released_by: req.user!.email };
-    await col.appReleases.updateOne({ version: q.version }, { $set: doc }, { upsert: true });
+    const doc = { version: q.version, sha256, size, storage_key: key, notes: q.notes, signature: q.signature, released_at: new Date(), released_by: req.user!.email };
+    // $setOnInsert: a parallel upload of the same version can't overwrite the first one.
+    try {
+      const r = await col.appReleases.updateOne({ version: q.version }, { $setOnInsert: doc }, { upsert: true });
+      if (!r.upsertedCount) return taken();
+    } catch (err) {
+      if (isDuplicateKey(err)) return taken();
+      throw err;
+    }
     await audit(req, 'app.release', q.version, { size, sha256 });
     return releaseView(doc);
   });
 
-  app.delete<{ Params: { version: string } }>('/releases/:version', async (req) => {
+  app.delete<{ Params: { version: string } }>('/releases/:version', { onRequest: superOnly }, async (req) => {
     await col.appReleases.deleteOne({ version: req.params.version });
     await col.appInstalls.updateMany({ 'update_request.version': req.params.version }, { $unset: { update_request: '' } });
     await audit(req, 'app.release.delete', req.params.version);
@@ -342,10 +370,11 @@ export async function appAdminRoutes(app: FastifyInstance) {
   });
 
   /** Ask apps to update. */
-  app.post('/updates', async (req, reply) => {
+  app.post('/updates', { onRequest: superOnly }, async (req, reply) => {
     const body = updateBody.parse(req.body);
     const rel = body.version ? await col.appReleases.findOne({ version: body.version }) : await latestRelease();
     if (!rel) return reply.code(400).send({ error: 'upload a release first' });
+    if (!rel.signature) return reply.code(400).send({ error: `version ${rel.version} isn't signed, so apps won't install it. Publish a build made with tools/publish.ps1.` });
     const target = String(rel.version);
     const installs = await col.appInstalls.find(body.installIds ? { id: { $in: body.installIds } } : {}, { projection: { id: 1, user_id: 1, version: 1 } }).toArray();
     const behind = installs.filter((i) => compareVersions(String(i.version), target) < 0);
